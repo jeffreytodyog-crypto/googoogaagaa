@@ -1,11 +1,11 @@
 {
-    "geode": "6.0.0-beta.3",
+    "geode": "6.1.0",
     "gd": {
         "win": "*"
     },
     "id": "jeffreytodyog.trajectory-buffer",
     "name": "Trajectory Input Buffer",
-    "version": "v1.0.0",
+    "version": "v1.0.1",
     "developer": "jeffreytodyog",
     "description": "A predictive input buffer that simulates the player ahead of time to save you from dying."
 }
