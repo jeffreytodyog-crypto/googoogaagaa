@@ -17,7 +17,10 @@ jobs:
         uses: geode-sdk/build-geode-mod@main
         id: build
         with:
-          sdk: 'latest'
+          # Use the Geode version declared in mod.json instead of whatever
+          # "latest" happens to be today. This is why run #38 broke: the SDK
+          # moved to 6.1.0 while mod.json still asked for 6.0.0-beta.3.
+          sdk: 'given'
           cli: 'latest'
 
       - name: Upload Artifact
