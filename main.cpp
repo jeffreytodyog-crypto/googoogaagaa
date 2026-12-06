@@ -33,8 +33,9 @@ private:
 
     int  m_waitTicks = -1;
     bool m_bufferedPush = true;
-    bool m_queuedOpposite = false;
     float m_frameDt = 0.25f;
+
+    static constexpr int kMaxDelayFrames = 6;
 
     std::vector<GameObject*> m_collisionScratch;
 
@@ -70,12 +71,26 @@ private:
         sim->m_height         = real->m_height;
         sim->m_gravityMod     = real->m_gravityMod;
         sim->m_isOnGround     = real->m_isOnGround;
+        sim->m_touchingGround = real->m_touchingGround;
         sim->m_isUpsideDown   = real->m_isUpsideDown;
         sim->m_vehicleSize    = real->m_vehicleSize;
         sim->m_playerSpeed    = real->m_playerSpeed;
         sim->m_yVelocity      = real->m_yVelocity;
         sim->m_gravity        = real->m_gravity;
         sim->m_speedMultiplier = real->m_speedMultiplier;
+        sim->m_yStart         = real->m_yStart;
+        sim->m_slopeStartTime = real->m_slopeStartTime;
+
+        // copyAttributes() does not touch these. Without them the clone starts
+        // mid-air, mid-slope or mid-dash with the wrong jump impulse.
+        sim->m_isOnSlope        = real->m_isOnSlope;
+        sim->m_wasOnSlope       = real->m_wasOnSlope;
+        sim->m_currentSlope     = real->m_currentSlope;
+        sim->m_lastGroundObject = real->m_lastGroundObject;
+        sim->m_isDashing        = real->m_isDashing;
+        sim->m_dashRing         = real->m_dashRing;
+        sim->m_isPlatformer     = real->m_isPlatformer;
+        sim->m_isSideways       = real->m_isSideways;
 
         sim->m_isShip    = real->m_isShip;
         sim->m_isBall    = real->m_isBall;
@@ -86,7 +101,9 @@ private:
         sim->m_isSwing   = real->m_isSwing;
 
         sim->m_isDead = false;
-        sim->m_touchedRings.clear();
+        // Clearing the set alone leaves stale pointers in m_touchingRings, so
+        // rings keep getting re-applied across simulations.
+        sim->resetTouchedRings(true);
     }
 
     bool isCollisionRelevant(GameObject* obj) const {
@@ -95,6 +112,7 @@ private:
             case GameObjectType::Solid:
             case GameObjectType::Hazard:
             case GameObjectType::AnimatedHazard:
+            case GameObjectType::Breakable:
             case GameObjectType::CollisionObject:
             case GameObjectType::Slope:
                 return true;
@@ -132,7 +150,6 @@ public:
         m_simulating       = false;
         m_firingBuffered   = false;
         m_waitTicks        = -1;
-        m_queuedOpposite   = false;
         m_physicalHolding  = false;
         m_gameHolding      = false;
     }
@@ -140,16 +157,17 @@ public:
     void cyclePreset() {
         m_presetIndex = (m_presetIndex + 1) % 7;
         m_waitTicks = -1;
-        m_queuedOpposite = false;
-        
+
+        // Delays are frames, and every frame is a full re-simulation, so the
+        // presets stay inside kMaxDelayFrames.
         switch (m_presetIndex) {
-            case 0: m_enabled = true;  m_maxTicksNormal = 2;  m_maxTicksWave = 2;  break;
-            case 1: m_enabled = true;  m_maxTicksNormal = 4;  m_maxTicksWave = 4;  break;
-            case 2: m_enabled = true;  m_maxTicksNormal = 8;  m_maxTicksWave = 8;  break;
-            case 3: m_enabled = true;  m_maxTicksNormal = 16; m_maxTicksWave = 8;  break;
-            case 4: m_enabled = true;  m_maxTicksNormal = 24; m_maxTicksWave = 8;  break;
-            case 5: m_enabled = true;  m_maxTicksNormal = 32; m_maxTicksWave = 8;  break;
-            case 6: m_enabled = false; m_maxTicksNormal = 0;  m_maxTicksWave = 0;  break;
+            case 0: m_enabled = true;  m_maxTicksNormal = 1; m_maxTicksWave = 1; break;
+            case 1: m_enabled = true;  m_maxTicksNormal = 2; m_maxTicksWave = 2; break;
+            case 2: m_enabled = true;  m_maxTicksNormal = 3; m_maxTicksWave = 2; break;
+            case 3: m_enabled = true;  m_maxTicksNormal = 4; m_maxTicksWave = 3; break;
+            case 4: m_enabled = true;  m_maxTicksNormal = 5; m_maxTicksWave = 3; break;
+            case 5: m_enabled = true;  m_maxTicksNormal = 6; m_maxTicksWave = 4; break;
+            case 6: m_enabled = false; m_maxTicksNormal = 0; m_maxTicksWave = 0; break;
         }
         
         printf("[InputBuffer] F6 Cycle -> Preset %d | Normal: %d | Wave: %d\n", 
@@ -173,7 +191,6 @@ public:
         }
         if (!m_simulating) {
             m_waitTicks = -1;
-            m_queuedOpposite = false;
             m_gameHolding = false;
         }
         return false;
@@ -186,7 +203,7 @@ public:
     int getSurvivalTicks(PlayLayer* pl, PlayerObject* realP1, PlayerObject* realP2,
                          bool isDual, int delayFrames, bool actionPush,
                          int maxTicks, bool returnTotalTicks = false) {
-        if (!pl || !m_simPlayer1 || !realP1) return maxTicks;
+        if (!pl || !m_simPlayer1 || !realP1) return 0;
 
         m_simulating = true;
         m_simulationDead = false;
@@ -210,11 +227,6 @@ public:
         int survived = 0;
         int elapsedTicks = 0;
         bool reachedInput = false;
-        bool isContinuousMode = realP1->m_isDart || realP1->m_isBird || realP1->m_isSwing ||
-                                (isDual && realP2 && (realP2->m_isDart || realP2->m_isBird ||
-                                                     realP2->m_isSwing));
-        int airborneTicks = 0;
-        int safeLandedTicks = 0;
 
         for (int i = 0; i < delayFrames + maxTicks; i++) {
             if (i == delayFrames) {
@@ -250,20 +262,9 @@ public:
             elapsedTicks++;
             if (i >= delayFrames) {
                 survived++;
-                if (!isContinuousMode) {
-                    bool p1Grounded = m_simPlayer1->m_isOnGround;
-                    bool p2Grounded = (!isDual || !m_simPlayer2) ? true : m_simPlayer2->m_isOnGround;
-                    if (!p1Grounded || !p2Grounded) {
-                        airborneTicks++;
-                        safeLandedTicks = 0;
-                    } else if (airborneTicks >= 15) {
-                        safeLandedTicks++;
-                        if (safeLandedTicks >= 10) {
-                            survived = maxTicks;
-                            break;
-                        }
-                    }
-                }
+                // NOTE: never fake this. Reporting maxTicks just because the
+                // clone stood still for 10 frames made a death 11 frames later
+                // look like a full-horizon survival.
             }
         }
 
@@ -280,7 +281,7 @@ public:
         bool isDual = pl->m_gameState.m_isDualMode && pl->m_player2 != nullptr && !isTwoPlayerControl;
 
         if (!isPlayer1) {
-            if (isDual && !isTwoPlayerControl && (m_waitTicks >= 0 || m_waitTicks == -2)) {
+            if (isDual && !isTwoPlayerControl && m_waitTicks >= 0) {
                 return false;
             }
             return true;
@@ -297,29 +298,27 @@ public:
         PlayerObject* p2 = isDual ? pl->m_player2 : nullptr;
         if (!p1 || p1->m_isDead) {
             m_waitTicks = -1;
-            m_queuedOpposite = false;
             m_gameHolding = push;
             return true;
         }
 
         if (p1->m_isShip || (isDual && p2 && p2->m_isShip)) {
             m_waitTicks = -1;
-            m_queuedOpposite = false;
             m_gameHolding = push;
             return true;
         }
 
         if (m_waitTicks >= 0) {
-            m_queuedOpposite = (push != m_bufferedPush);
-            return false;
-        }
-
-        if (m_waitTicks == -2) {
-            m_waitTicks = -1;
-            m_queuedOpposite = false;
-            if (m_gameHolding != !m_bufferedPush) {
-                m_SimFireButton(pl, !m_bufferedPush);
+            if (push != m_bufferedPush) {
+                // Opposite input while the press is still buffered. The player
+                // changed their mind: cancel the queued action and deliver this
+                // one immediately instead of injecting a phantom tap later.
+                m_waitTicks = -1;
+                m_gameHolding = push;
+                return true;
             }
+            // Same direction as the buffered action: it is already queued.
+            return false;
         }
 
         bool isWave = p1->m_isDart || (isDual && p2 && p2->m_isDart);
@@ -335,11 +334,14 @@ public:
             return true;
         }
 
-        m_queuedOpposite = false;
         const char* act = push ? "PRESS" : "RELEASE";
 
-        int targetHorizon = isMiniWave ? 50 : (isWave ? 65 : 160);
+        // Every candidate delay is a full re-simulation, so this is a hard
+        // frame-time budget, not a suggestion. 32 delays x 160 ticks was ~5k
+        // player updates on the exact input the mod is supposed to rescue.
+        int targetHorizon = isMiniWave ? 40 : (isWave ? 60 : 120);
         int maxDelayFrames = isWave ? m_maxTicksWave : m_maxTicksNormal;
+        if (maxDelayFrames > kMaxDelayFrames) maxDelayFrames = kMaxDelayFrames;
 
         int ticksFrame0 = getSurvivalTicks(pl, p1, p2, isDual, 0, push, targetHorizon, isWave);
         
@@ -407,7 +409,6 @@ public:
         if (player->m_isShip ||
             (pl->m_gameState.m_isDualMode && pl->m_player2 && pl->m_player2->m_isShip)) {
             m_waitTicks = -1;
-            m_queuedOpposite = false;
             if (m_gameHolding != m_physicalHolding) {
                 m_SimFireButton(pl, m_physicalHolding);
             }
@@ -416,18 +417,9 @@ public:
 
         if (m_waitTicks == 0) {
             m_SimFireButton(pl, m_bufferedPush);
-            if (m_queuedOpposite) {
-                m_waitTicks = -2;
-                m_queuedOpposite = false;
-            } else {
-                m_waitTicks = -1;
-            }
+            m_waitTicks = -1;
         } else if (m_waitTicks > 0) {
             m_waitTicks--;
-        } else if (m_waitTicks == -2) {
-            m_SimFireButton(pl, !m_bufferedPush);
-            m_queuedOpposite = false;
-            m_waitTicks = -1;
         } else if (m_waitTicks == -1) {
             if (m_gameHolding != m_physicalHolding) {
                 m_SimFireButton(pl, m_physicalHolding);
@@ -454,7 +446,7 @@ public:
             if (isCollisionRelevant(obj)) m_collisionScratch.push_back(obj);
         }
         layer->GJBaseGameLayer::collisionCheckObjects(player, &m_collisionScratch,
-                                                      m_collisionScratch.size(), dt);
+                                                      static_cast<int>(m_collisionScratch.size()), dt);
     }
 };
 
@@ -466,7 +458,7 @@ $on_mod(Loaded) {
     freopen_s(&f, "CONOUT$", "w", stdout);
     SetConsoleTitleA("GuacTuah - Live Console");
     printf("============================================================\n");
-    printf(" [InputBuffer] v5.3 LOADED (Collision Fix)\n");
+    printf(" [InputBuffer] v5.4 LOADED (Buffer + Physics Fix)\n");
     printf(" [InputBuffer] Press F6 in-level to cycle\n");
     printf("============================================================\n");
 }
