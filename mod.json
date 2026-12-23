@@ -5,7 +5,7 @@
     },
     "id": "jeffreytodyog.trajectory-buffer",
     "name": "Trajectory Input Buffer",
-    "version": "v1.0.1",
+    "version": "v1.0.2",
     "developer": "jeffreytodyog",
     "description": "A predictive input buffer that simulates the player ahead of time to save you from dying."
 }
